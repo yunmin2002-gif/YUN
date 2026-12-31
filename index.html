@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>술자리 정산기</title>
+<style>
+:root{color-scheme:light dark;--bg:#e9eef0;--card:#fff;--ink:#17272d;--sub:#5d7078;--line:#c9d5d9;--main:#0b6e5f}
+@media(prefers-color-scheme:dark){:root{--bg:#101b1f;--card:#19282e;--ink:#e6eef0;--sub:#9cb0b7;--line:#33474f;--main:#4fc3ae}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,"Apple SD Gothic Neo","Malgun Gothic",sans-serif}
+main{max-width:880px;margin:auto;padding:20px 16px;display:grid;gap:16px}
+h1{margin:0;font-size:1.7rem}
+h2{margin:0 0 10px;font-size:1.05rem}
+section{background:var(--card);border-radius:12px;padding:16px;min-width:0}
+input,select,button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:9px 11px}
+input,select{width:100%;min-width:0}
+button{cursor:pointer}
+.primary{background:var(--main);border-color:var(--main);color:var(--card);font-weight:700}
+.row,.chips{display:flex;gap:8px;flex-wrap:wrap}
+.row>input{flex:1}
+.chips{margin-top:10px}
+.chips label{display:flex;gap:6px;align-items:center}
+.chips input{width:auto}
+form.pay{display:grid;gap:8px}
+ul{list-style:none;margin:0;padding:0}
+li{display:flex;gap:10px;align-items:center;justify-content:space-between;padding:10px 0;border-top:1px dashed var(--line);overflow-wrap:anywhere}
+li label{display:flex;gap:10px;align-items:center;flex:1}
+li input{width:20px;height:20px;flex:none;accent-color:var(--main)}
+.done b{text-decoration:line-through;color:var(--sub)}
+small{color:var(--sub)}
+@media(min-width:720px){main{grid-template-columns:1fr 1fr;align-items:start}h1,.wide{grid-column:1/-1}}
+</style>
+</head>
+<body>
+<main>
+  <h1>술자리 정산기</h1>
+  <section class="wide">
+    <h2>참석자</h2>
+    <form id="personForm" class="row">
+      <input id="personName" placeholder="이름" maxlength="10" required aria-label="이름">
+      <button class="primary">추가</button>
+    </form>
+    <div id="people" class="chips"></div>
+  </section>
+  <section>
+    <h2>결제 내역</h2>
+    <form id="payForm" class="pay">
+      <input id="title" placeholder="항목명 (예: 1차 고깃집)" maxlength="30" required aria-label="항목명">
+      <input id="amount" type="number" min="1" max="100000000" step="1" inputmode="numeric" placeholder="금액(원)" required aria-label="금액">
+      <select id="payer" required aria-label="결제자"></select>
+      <small>함께한 사람</small>
+      <div id="members" class="chips"></div>
+      <button class="primary">결제 추가</button>
+    </form>
+    <ul id="payments"></ul>
+  </section>
+  <section>
+    <h2>보낼 돈</h2>
+    <small>송금을 마치면 체크하세요.</small>
+    <ul id="results"></ul>
+    <div class="row">
+      <button id="copy" class="primary">결과 복사</button>
+      <button id="csv">CSV 내려받기</button>
+      <button id="reset">오늘 기록 초기화</button>
+    </div>
+    <small id="msg" role="status"></small>
+  </section>
+</main>
+<script>
+const KEY = 'settle-v1';
+let state = { people: [], payments: [], checks: {} };
+try { state = { ...state, ...JSON.parse(localStorage.getItem(KEY)) }; } catch (e) {}
+
+const $ = id => document.getElementById(id);
+const won = n => n.toLocaleString('ko-KR') + '원';
+const el = (tag, props = {}, ...kids) => {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...kids);
+  return node;
+};
+const save = () => {
+  try { localStorage.setItem(KEY, JSON.stringify(state)); }
+  catch (e) { $('msg').textContent = '이 환경에서는 자동 저장이 안 돼요.'; }
+};
+
+// 각자의 잔액(낸 돈 - 쓴 돈)을 구한 뒤, 가장 큰 채무자와 채권자를 차례로 연결
+function settle() {
+  const bal = Object.fromEntries(state.people.map(p => [p, 0]));
+  state.payments.forEach((p, i) => {
+    bal[p.payer] += p.amount;
+    const share = Math.floor(p.amount / p.members.length);
+    const rest = p.amount % p.members.length;
+    p.members.forEach((m, j) => {
+      // 남는 1원 단위는 항목마다 돌아가며 부담
+      const extra = (j - i % p.members.length + p.members.length) % p.members.length < rest ? 1 : 0;
+      bal[m] -= share + extra;
+    });
+  });
+  const list = Object.entries(bal);
+  const debt = list.filter(x => x[1] < 0).map(([n, v]) => ({ n, v: -v })).sort((a, b) => b.v - a.v);
+  const cred = list.filter(x => x[1] > 0).map(([n, v]) => ({ n, v })).sort((a, b) => b.v - a.v);
+  const out = [];
+  let d = 0, c = 0;
+  while (d < debt.length && c < cred.length) {
+    const amount = Math.min(debt[d].v, cred[c].v);
+    out.push({ from: debt[d].n, to: cred[c].n, amount, key: JSON.stringify([debt[d].n, cred[c].n, amount]) });
+    debt[d].v -= amount;
+    cred[c].v -= amount;
+    if (!debt[d].v) d++;
+    if (!cred[c].v) c++;
+  }
+  return out;
+}
+
+const text = t => `${t.from} → ${t.to} ${won(t.amount)}`;
+
+function render() {
+  const results = settle();
+  // 금액이 바뀐 송금의 체크는 삭제
+  state.checks = Object.fromEntries(results.filter(t => state.checks[t.key]).map(t => [t.key, state.checks[t.key]]));
+
+  $('people').replaceChildren(...state.people.map(name =>
+    el('button', { type: 'button', textContent: name + ' ✕', ariaLabel: name + ' 삭제', onclick: () => removePerson(name) })));
+  $('payer').replaceChildren(el('option', { value: '', textContent: '결제자 선택' }),
+    ...state.people.map(n => el('option', { value: n, textContent: n })));
+  $('members').replaceChildren(...state.people.map(n =>
+    el('label', {}, el('input', { type: 'checkbox', value: n, checked: true }), n)));
+
+  $('payments').replaceChildren(...state.payments.map((p, i) =>
+    el('li', {},
+      el('div', {}, `${p.title} ${won(p.amount)}`, el('br'), el('small', { textContent: `${p.payer} 결제, 함께: ${p.members.join(', ')}` })),
+      el('button', { textContent: '삭제', onclick: () => { state.payments.splice(i, 1); update(); } }))));
+
+  $('results').replaceChildren(...(results.length ? results.map(t => {
+    const at = state.checks[t.key];
+    const box = el('input', { type: 'checkbox', checked: !!at, onchange: () => {
+      if (box.checked) state.checks[t.key] = new Date().toISOString();
+      else delete state.checks[t.key];
+      update();
+    } });
+    return el('li', { className: at ? 'done' : '' },
+      el('label', {}, box, el('div', {}, el('b', { textContent: text(t) }), el('br'),
+        el('small', { textContent: at ? '완료 ' + new Date(at).toLocaleString('ko-KR') : '송금 전' }))));
+  }) : [el('li', { textContent: '결제를 추가하면 여기에 나와요.' })]));
+}
+
+function update() { render(); save(); }
+
+function removePerson(name) {
+  if (state.payments.some(p => p.payer === name || p.members.includes(name))) {
+    $('msg').textContent = `${name}님이 포함된 결제를 먼저 삭제해 주세요.`;
+    alert($('msg').textContent);
+    return;
+  }
+  state.people = state.people.filter(p => p !== name);
+  update();
+}
+
+$('personForm').onsubmit = e => {
+  e.preventDefault();
+  const name = $('personName').value.trim();
+  if (!name) return;
+  if (state.people.includes(name)) return alert('같은 이름이 있어요.');
+  state.people.push(name);
+  e.target.reset();
+  update();
+};
+
+$('payForm').onsubmit = e => {
+  e.preventDefault();
+  const title = $('title').value.trim();
+  const amount = Number($('amount').value);
+  const members = [...$('members').querySelectorAll('input:checked')].map(i => i.value);
+  if (!title || !members.length) return alert('항목명과 함께한 사람을 확인해 주세요.');
+  state.payments.push({ title, amount, payer: $('payer').value, members });
+  e.target.reset();
+  update();
+};
+
+$('copy').onclick = async () => {
+  const body = settle().map(t => text(t) + (state.checks[t.key] ? ' (완료)' : '')).join('\n');
+  if (!body) return $('msg').textContent = '복사할 결과가 없어요.';
+  try {
+    await navigator.clipboard.writeText(body);
+    $('msg').textContent = '결과를 복사했어요.';
+  } catch (e) { prompt('아래 내용을 복사하세요', body); }
+};
+
+$('csv').onclick = () => {
+  // 따옴표 처리와 엑셀 수식 실행 방지
+  const cell = v => '"' + String(v).replace(/^[=+\-@]/, "'$&").replace(/"/g, '""') + '"';
+  const rows = [['보내는 사람', '받는 사람', '금액', '완료 여부', '완료 시각'],
+    ...settle().map(t => [t.from, t.to, t.amount, state.checks[t.key] ? '완료' : '미완료',
+      state.checks[t.key] ? new Date(state.checks[t.key]).toLocaleString('ko-KR') : ''])];
+  const blob = new Blob(['\uFEFF' + rows.map(r => r.map(cell).join(',')).join('\r\n')], { type: 'text/csv;charset=utf-8' });
+  const a = el('a', { href: URL.createObjectURL(blob), download: '정산기록.csv' });
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+};
+
+$('reset').onclick = () => {
+  if (!confirm('결제 내역과 체크 기록을 지울까요? 참석자는 남아요.')) return;
+  state.payments = [];
+  state.checks = {};
+  update();
+  $('msg').textContent = '기록을 초기화했어요.';
+};
+
+render();
+</script>
+</body>
+</html>
